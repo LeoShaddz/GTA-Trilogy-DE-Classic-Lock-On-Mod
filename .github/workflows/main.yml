@@ -1,0 +1,45 @@
+name: Compilar Classic Lock-On (SA, VC, III)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o codigo
+        uses: actions/checkout@v6
+
+      - name: Instalar MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+
+      - name: Compilar os tres plugins
+        run: |
+          set -euo pipefail
+          build() {
+            pasta="$1"; nome="$2"
+            mkdir -p "out/$pasta"
+            x86_64-w64-mingw32-g++ -O2 -fno-builtin -fno-tree-vectorize -Wall \
+              -shared -nostdlib -fno-exceptions -fno-rtti -fno-stack-protector \
+              -mno-stack-arg-probe -e DllMain \
+              -o "out/$pasta/$nome.asi" "$pasta/$nome.cpp" -lkernel32 -luser32 -s
+            cp "$pasta/$nome.ini" "$pasta/LEIAME.txt" "out/$pasta/"
+          }
+          build sa  ClassicLockOn
+          build vc  ClassicLockOnVC
+          build iii ClassicLockOnIII
+          ls -lR out
+
+      - name: Enviar os arquivos compilados
+        uses: actions/upload-artifact@v7
+        with:
+          name: ClassicLockOn-SA-VC-III
+          path: out/
+          if-no-files-found: error
