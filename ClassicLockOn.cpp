@@ -152,6 +152,9 @@ static void DrawFreeAimTriangle()
     if (!player || *(void* const*)(player + 0xA18)) return;          // locked on: other marker
     if ((*(const uint32_t*)(player + 0x634) & 0x100) && *(void* const*)(player + 0x7C8))
         return;                                                      // in a vehicle
+    // fists and melee weapons (types 0-15) only lock on, so just the lock-on marker is used
+    int slot = *(const int8_t*)(player + 0xA10);
+    if (slot >= 0 && slot < 13 && *(const uint32_t*)(player + 0x7F0 + slot * 0x28) < 16) return;
     const uint8_t* target = *(const uint8_t* const*)(player + 0xAD0);
     if (!target || (target[0x6A] & 7) != 3) return;                  // peds only
     if (!IsAiming((void*)player)) return;                            // button released
@@ -230,9 +233,9 @@ static uint8_t* AllocNear(uint8_t* target)
     uintptr_t gran = si.dwAllocationGranularity;
     uintptr_t t = (uintptr_t)target & ~(gran - 1);
     for (uintptr_t d = gran; d < 0x70000000; d += gran) {
-        void* p = VirtualAlloc((void*)(t - d), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        void* p = VirtualAlloc((void*)(t - d), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (p) return (uint8_t*)p;
-        p = VirtualAlloc((void*)(t + d), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        p = VirtualAlloc((void*)(t + d), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (p) return (uint8_t*)p;
     }
     return nullptr;
@@ -353,8 +356,15 @@ static void Install(HMODULE self)
     }
 
     uint8_t* stub = AllocNear(hook);
-    if (stub) BuildStub(stub);
-    if (!stub || !Redirect(hook, stub, 8)) {
+    DWORD prot;
+    if (stub) {
+        // write all the trampolines first, then make the page executable and read-only
+        BuildStub(stub);
+        BuildCrosshairStub(stub + 0x800);
+        Code t{stub + 0xC00};
+        t.jmpAbs((const void*)&RenderEffects);
+    }
+    if (!stub || !VirtualProtect(stub, 0x1000, PAGE_EXECUTE_READ, &prot) || !Redirect(hook, stub, 8)) {
         Log(self, "Could not patch the game (memory allocation or protection failed).\r\n");
         return;
     }
@@ -364,7 +374,6 @@ static void Install(HMODULE self)
         uint8_t* x = g_base + RVA_XHAIR;
         uint8_t* xstub = stub + 0x800;
         if (Same(x, "\x4C\x39\xBF\x18\x0A\x00\x00\x74\x26", 9)) {
-            BuildCrosshairStub(xstub);
             ok = Redirect(x, xstub, 9) && ok;
         } else ok = false;
     }
@@ -380,16 +389,14 @@ static void Install(HMODULE self)
             Same(g_base + RVA_MOUSE_AIM, "\x48\x89\x74\x24\x18\x41\x56\x48", 8) &&
             Same(g_base + RVA_SUBMIT, "\x48\x89\x5C\x24\x08\x55\x48\x8D", 8) &&
             VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old)) {
-            Code c{cstub};
-            c.jmpAbs((const void*)&RenderEffects);
             *(int32_t*)(call + 1) = (int32_t)(cstub - (call + 5));
             VirtualProtect(call, 5, old, &old);
             FlushInstructionCache(GetCurrentProcess(), call, 5);
         } else ok = false;
     }
 
-    Log(self, ok ? "ClassicLockOn 1.4 installed.\r\n"
-                 : "ClassicLockOn 1.4 installed, but part of it did not match this game build.\r\n");
+    Log(self, ok ? "ClassicLockOn 1.4.2 installed.\r\n"
+                 : "ClassicLockOn 1.4.2 installed, but part of it did not match this game build.\r\n");
 }
 
 extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)

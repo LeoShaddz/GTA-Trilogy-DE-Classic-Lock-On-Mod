@@ -54,6 +54,8 @@ static float    g_userScale;                 // 0 = automatic
 static bool     g_hideDefinitive = true, g_freeAim = true, g_log;
 static HMODULE  g_self;
 static float    g_scrW, g_scrH;
+static DWORD    g_triangleDelay = 5000;      // ms without the free aim triangle after a lock-on
+static DWORD    g_blockUntil;                // 0 = triangle allowed
 
 // ---------------------------------------------------------------- game data
 // index in the ped pool, or -1 when the pointer is not a live ped
@@ -182,7 +184,7 @@ static void DrawLockOn(int weapon)
     float size = m.size;
     if (size > 1.2f) size = 1.2f;
     if (size < 0.3f) size = 0.3f;
-    if (m.releaseUntil) { size *= 0.9f; m.pulse += 2.0f; m.angle += 0.75f; }
+    if (m.releaseUntil) { size *= 0.9f; m.pulse = 2.0f; m.angle += 0.75f; } // 2, not cumulative
     else m.angle += 0.05f;
     if (m.angle > 6.283f) m.angle = 0.0f;
     m.size = size;
@@ -222,6 +224,31 @@ static void UpdateMarkerTarget(const uint8_t* player, const uint8_t* ped)
     if (!m.releaseUntil) m.size = 1.0f - Dist(Pos(player), p) * 0.02f;
 }
 
+// ---------------------------------------------------------------- new aim press
+// The camera can go back to an aiming mode for some seconds after the button is released,
+// so the triangle is held back after a lock-on. A new press of an aim button (right mouse,
+// LT or RB) ends that wait early.
+struct PadState { DWORD packet; WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; };
+typedef DWORD (WINAPI *PadFn)(DWORD, PadState*);
+
+static bool AimButtonPressed()      // true only on the frame the button goes down
+{
+    static PadFn pad;
+    static bool loaded, before;
+    if (!loaded) {
+        loaded = true;
+        HMODULE x = LoadLibraryA("xinput1_3.dll");
+        if (!x) x = LoadLibraryA("xinput1_4.dll");
+        if (x) pad = (PadFn)GetProcAddress(x, "XInputGetState");
+    }
+    bool down = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    static PadState s;
+    if (pad && pad(0, &s) == 0 && (s.lt > 60 || (s.buttons & 0x0200))) down = true;
+    bool pressed = down && !before;
+    before = down;
+    return pressed;
+}
+
 // returns true while the player has a locked target
 static bool LockOn(const uint8_t* player, int aiming)
 {
@@ -232,6 +259,7 @@ static bool LockOn(const uint8_t* player, int aiming)
         if (!m.active || m.ped != target || m.releaseUntil) { m.angle = 0.0f; m.pulse = 0.0f; }
         m.active = true; m.ped = target; m.flag = PedFlag(i);
         m.releaseUntil = 0; m.lostFrames = 0; m.pulse = 0.0f;
+        g_blockUntil = 0;
         UpdateMarkerTarget(player, target);
         DrawLockOn(Weapon(player));
         return true;
@@ -250,6 +278,8 @@ static bool LockOn(const uint8_t* player, int aiming)
             return false;
         }
         m.releaseUntil = now + 400;
+        g_blockUntil = now + g_triangleDelay;
+        if (!g_blockUntil) g_blockUntil = 1;
         if (!m.releaseUntil) m.releaseUntil = 1;
     }
     if ((int32_t)(now - m.releaseUntil) >= 0) { m.active = false; return false; }
@@ -414,10 +444,14 @@ extern "C" void CrossHairs()
     g_scrW = (float)((DimFn)(g_base + RVA_SCREEN_W))();
     g_scrH = (float)((DimFn)(g_base + RVA_SCREEN_H))();
 
+    bool newPress = AimButtonPressed();
     LockOn(player, aiming);
+    if (g_blockUntil && !g_marker.active &&
+        (newPress || (int32_t)(GetTickCount() - g_blockUntil) >= 0))
+        g_blockUntil = 0;
 
     const uint8_t* under = nullptr;
-    if (g_freeAim && !locked && aiming &&
+    if (g_freeAim && !locked && !g_marker.active && !g_blockUntil && aiming &&
         *(const uint32_t*)(player + PED_STATE) != STATE_DRIVING) {
         under = PedUnderCrosshair(player, aiming);
         if (under) DrawFreeAimTriangle(player, under);
@@ -461,6 +495,7 @@ static void Install(HMODULE self)
     g_userScale = percent > 0 ? percent / 100.0f : 0.0f;
     g_hideDefinitive = GetPrivateProfileIntA("ClassicLockOn", "HideDefinitiveMarker", 1, ini) != 0;
     g_freeAim = GetPrivateProfileIntA("ClassicLockOn", "FreeAimTriangle", 1, ini) != 0;
+    g_triangleDelay = GetPrivateProfileIntA("ClassicLockOn", "TriangleDelayAfterLockMs", 5000, ini);
 
     g_base = (uint8_t*)GetModuleHandleA(nullptr);
     auto nt = (IMAGE_NT_HEADERS*)(g_base + ((IMAGE_DOS_HEADER*)g_base)->e_lfanew);
@@ -491,7 +526,7 @@ static void Install(HMODULE self)
     *(int32_t*)(call + 1) = (int32_t)(stub - (call + 5));
     VirtualProtect(call, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), call, 5);
-    Log("ClassicLockOnIII 1.0 installed.\r\n");
+    Log("ClassicLockOnIII 1.3 installed.\r\n");
 }
 
 extern "C" BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
